@@ -106,6 +106,7 @@ async function checkAnchor(ev) {
   const q = TOUCH ? `?touch=${TOUCH}` : "";
   const p = await api(`/api/v2/proof/${root}${q}`);
   if (p.status !== 200 || !p.body || p.body.found === false) {
+    state.alerts++;
     alert(`anchor ${short(root)} announced but /api/v2/proof says ${p.status}`);
     return;
   }
@@ -125,10 +126,16 @@ async function checkAnchor(ev) {
   }
 }
 
-async function processEvent(ev) {
+async function processEvent(ev, replay = false) {
   TS = ev.ts ? String(ev.ts).slice(11, 19) : null; // replay with the event's own time
   if (typeof ev.seq === "number") {
-    if (state.lastSeq && ev.seq > state.lastSeq + 1) await backfill(state.lastSeq);
+    if (!replay && state.lastSeq && ev.seq > state.lastSeq + 1) {
+      // A delta may include the triggering event. A cursor alone does not prove delivery.
+      const timestamp = TS;
+      const included = await backfill(state.lastSeq, ev.seq);
+      TS = included ? null : timestamp;
+      if (included) return;
+    }
     state.lastSeq = Math.max(state.lastSeq, ev.seq);
   }
   switch (ev.type) {
@@ -156,10 +163,15 @@ async function processEvent(ev) {
   TS = null;
 }
 
-async function backfill(since) {
+async function backfill(since, triggerSeq) {
   const d = await api(`/api/v2/witness/delta?since=${since}`);
-  for (const ev of d.body?.events || []) await processEvent(ev);
+  let included = false;
+  for (const ev of d.body?.events || []) {
+    await processEvent(ev, true);
+    if (ev.seq === triggerSeq) included = true;
+  }
   if (d.body?.upTo) state.lastSeq = Math.max(state.lastSeq, d.body.upTo);
+  return included;
 }
 
 // ---- audit mode ------------------------------------------------------------
@@ -172,7 +184,11 @@ async function audit() {
   if (!ids.size) { log("nothing to audit: no sntl-gift-*.json here and no --check given"); return; }
   for (const id of ids) {
     const r = await api(`/attestation/verify/${id}`);
-    if (r.status !== 200 || !r.body?.exists) { alert(`verify ${short(id, 24)}: ${r.status}`); continue; }
+    if (r.status !== 200 || !r.body?.exists) {
+      state.alerts++;
+      alert(`verify ${short(id, 24)}: ${r.status}`);
+      continue;
+    }
     const rec = r.body.record;
     const drift = rec.sntlId !== `SNTL-ID:${rec.fingerprint}`;
     const line = `${short(id, 24)} -> ${short(rec.sntlId, 24)} fp=${short(rec.fingerprint)} tier=${rec.tier}`;
@@ -192,7 +208,9 @@ async function follow() {
   const deadline = DURATION > 0 ? Date.now() + DURATION * 1000 : Infinity;
   while (Date.now() < deadline) {
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(), Math.max(1000, deadline - Date.now()));
+    const timer = Number.isFinite(deadline)
+      ? setTimeout(() => ac.abort(), Math.max(1000, deadline - Date.now()))
+      : undefined;
     try {
       const res = await fetch(`${BASE}/api/v2/stream`, { signal: ac.signal });
       const reader = res.body.getReader();
